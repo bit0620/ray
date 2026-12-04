@@ -5,6 +5,7 @@ import pathlib
 import re
 from typing import (
     TYPE_CHECKING,
+    Any,
     Callable,
     Iterator,
     List,
@@ -369,16 +370,28 @@ def _get_file_infos_parallel(
         "metadata fetching."
     )
 
-    def _file_infos_fetcher(paths: List[str]) -> List[Tuple[str, int]]:
-        fs = filesystem
-        return list(
-            itertools.chain.from_iterable(
-                _get_file_infos(path, fs, ignore_missing_paths) for path in paths
-            )
-        )
-
+    # The fetcher and its extra arguments are passed as task arguments rather than
+    # closed over, so `cached_remote_fn` below sees the same function object on every
+    # call. A per-call closure would add an entry to its `CACHED_FUNCTIONS` cache (and
+    # a new remote function export) each time metadata is expanded.
     yield from _fetch_metadata_parallel(
-        paths, _file_infos_fetcher, PATHS_PER_FILE_SIZE_FETCH_TASK
+        paths,
+        _fetch_file_infos,
+        PATHS_PER_FILE_SIZE_FETCH_TASK,
+        task_args=(filesystem, ignore_missing_paths),
+    )
+
+
+def _fetch_file_infos(
+    paths: List[str],
+    filesystem: "RetryingPyFileSystem",
+    ignore_missing_paths: bool,
+) -> List[Tuple[str, int]]:
+    """Fetch the file infos for ``paths``; runs as a remote task."""
+    return list(
+        itertools.chain.from_iterable(
+            _get_file_infos(path, filesystem, ignore_missing_paths) for path in paths
+        )
     )
 
 
@@ -388,11 +401,15 @@ Meta = TypeVar("Meta")
 
 def _fetch_metadata_parallel(
     uris: List[Uri],
-    fetch_func: Callable[[List[Uri]], List[Meta]],
+    fetch_func: Callable[..., List[Meta]],
     desired_uris_per_task: int,
+    task_args: Tuple[Any, ...] = (),
     **ray_remote_args,
 ) -> Iterator[Meta]:
-    """Fetch file metadata in parallel using Ray tasks."""
+    """Fetch file metadata in parallel using Ray tasks.
+
+    ``task_args`` are forwarded to every ``fetch_func`` task after its chunk of URIs.
+    """
     remote_fetch_func = cached_remote_fn(fetch_func)
     ray_remote_args = merge_label_selector(
         dict(ray_remote_args),
@@ -411,7 +428,7 @@ def _fetch_metadata_parallel(
     for uri_chunk in np.array_split(uris, parallelism):
         if len(uri_chunk) == 0:
             continue
-        fetch_tasks.append(remote_fetch_func.remote(uri_chunk))
+        fetch_tasks.append(remote_fetch_func.remote(uri_chunk, *task_args))
     results = metadata_fetch_bar.fetch_until_complete(fetch_tasks)
     yield from itertools.chain.from_iterable(results)
 
