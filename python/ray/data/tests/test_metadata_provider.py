@@ -10,6 +10,8 @@ import pytest
 from pyarrow.fs import LocalFileSystem
 from pytest_lazy_fixtures import lf as lazy_fixture
 
+from ray.data._internal import remote_fn
+from ray.data._internal.util import RetryingPyFileSystem
 from ray.data.datasource import (
     BaseFileMetadataProvider,
     DefaultFileMetadataProvider,
@@ -364,6 +366,34 @@ def test_default_file_metadata_provider_many_files_diff_dirs(
                 list, zip(*meta_provider.expand_paths(dir_paths, fs))
             )
         assert len(file_paths) == len(paths) * num_dfs
+
+
+def test_parallel_metadata_fetch_keeps_driver_cache_bounded(
+    ray_start_regular_shared, tmp_path
+):
+    """Expanding the same paths repeatedly must not grow the driver caches.
+
+    ``_get_file_infos_parallel`` used to build a new fetcher closure per call and
+    pass it to ``cached_remote_fn``, so every expansion added a remote function to
+    ``CACHED_FUNCTIONS`` (and a new export on the driver).
+    """
+    paths = []
+    for i in range(4 * FILE_SIZE_FETCH_PARALLELIZATION_THRESHOLD):
+        path = tmp_path / f"dir_{i % 4}" / f"test_{i}.csv"
+        path.parent.mkdir(exist_ok=True)
+        pd.DataFrame({"one": [i]}).to_csv(path, index=False)
+        paths.append(str(path))
+    fs = RetryingPyFileSystem.wrap(LocalFileSystem(), [])
+
+    def expand():
+        return list(_get_file_infos_parallel(paths, fs, False))
+
+    expected = [(path, os.path.getsize(path)) for path in paths]
+    assert expand() == expected
+    size = len(remote_fn.CACHED_FUNCTIONS)
+    for _ in range(3):
+        assert expand() == expected
+    assert len(remote_fn.CACHED_FUNCTIONS) == size
 
 
 if __name__ == "__main__":
