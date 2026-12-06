@@ -11,6 +11,8 @@ from google.cloud.bigquery import job
 from google.cloud.bigquery_storage_v1.types import stream as gcbqs_stream
 
 import ray
+from ray.data._internal import remote_fn
+from ray.data._internal.datasource import bigquery_datasink
 from ray.data._internal.datasource.bigquery_datasink import BigQueryDatasink
 from ray.data._internal.datasource.bigquery_datasource import BigQueryDatasource
 from ray.data._internal.execution.interfaces.task_context import TaskContext
@@ -313,6 +315,39 @@ class TestWriteBigQuery:
         # write() always calls ray.get(), but with an empty list since the
         # zero-row block is filtered out (no remote write tasks launched).
         ray_get_mock.assert_called_once_with([])
+
+    def test_write_reuses_one_remote_function(self, ray_get_mock):
+        """Repeated writes must not add entries to the remote-fn cache.
+
+        The per-block write function used to be a closure defined in ``write()``.
+        ``write()`` runs inside a write task, and a worker process runs many of
+        them, so each call passed a new callable to ``cached_remote_fn`` and added
+        a ``CACHED_FUNCTIONS`` entry (plus a new remote function export) to that
+        worker.
+        """
+        bq_datasink = BigQueryDatasink(
+            project_id=_TEST_GCP_PROJECT_ID,
+            dataset=_TEST_BQ_DATASET,
+        )
+        # Empty blocks are filtered out before any task is launched, so this
+        # measures only the remote function the sink creates per call.
+        block = pa.Table.from_arrays([pa.array([], type=pa.int64())], names=["data"])
+        ctx = TaskContext(1, "")
+
+        def run():
+            bq_datasink.write(blocks=[block], ctx=ctx)
+
+        run()
+        size = len(remote_fn.CACHED_FUNCTIONS)
+        for _ in range(3):
+            run()
+        assert len(remote_fn.CACHED_FUNCTIONS) == size
+
+        # The entry is the module-level writer, not a per-call closure.
+        assert any(
+            fn is bigquery_datasink._write_single_block
+            for fn, _ in remote_fn.CACHED_FUNCTIONS
+        )
 
 
 if __name__ == "__main__":
